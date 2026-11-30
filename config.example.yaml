@@ -534,9 +534,10 @@ upstream:
     orphan-delegation-compatibility: false
     # When true, a downstream Responses WebSocket turn that is pinned to one credential (for example
     # after a compaction) retries once on another credential when the pinned credential reports a
-    # quota error (HTTP 429, usage_limit_reached) before any output reached the client. Applies only
-    # when the upstream transport is HTTP, where the proxy holds the full transcript. If the retry
-    # also fails before output, the client receives the pinned credential's quota error unchanged.
+    # quota or cooldown error (HTTP 429, usage_limit_reached) before any output reached the client.
+    # Applies to every turn that is not a native upstream WebSocket passthrough (the proxy then holds
+    # the full transcript), which includes all turns of credentials without upstream WebSockets. If
+    # the retry also fails before output, the client receives the pinned credential's quota error.
     # Default: false
     pinned-quota-failover: false
     # When true, scope Codex usage_limit_reached quota cooldowns to the requested model rather

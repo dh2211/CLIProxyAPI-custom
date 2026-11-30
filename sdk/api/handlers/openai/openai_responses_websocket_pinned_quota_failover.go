@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -26,31 +27,57 @@ type responsesWebsocketPinnedQuotaFailover struct {
 	// surfaceOriginal reports that the failover attempt also failed before any
 	// output, so the client must receive the pinned credential's quota error.
 	surfaceOriginal bool
+	sessionID       string
+	pinnedAuthID    string
+}
+
+// responsesWebsocketPinnedQuotaAttempt describes the attempt whose error the
+// handler is about to forward.
+type responsesWebsocketPinnedQuotaAttempt struct {
+	sessionID   string
+	modelName   string
+	requestJSON []byte
+	// pinnedAuthID is the credential the turn was pinned to, empty when unpinned.
+	pinnedAuthID string
+	// attemptedAuthID is the credential the conductor reported as selected.
+	attemptedAuthID string
+	// selectedAuthObserved is false when the attempt failed before the conductor
+	// selected any credential, for example because the pinned credential entered
+	// a cooldown after the turn checked it.
+	selectedAuthObserved bool
+	downstreamCommitted  bool
+}
+
+// withholdReplayError reports whether an error of the replay on another
+// credential must be withheld so the handler can answer with the pinned
+// credential's quota error instead. It must run before any other error handling,
+// because the replay can fail in ways that never reach decide.
+func (s *responsesWebsocketPinnedQuotaFailover) withholdReplayError(errMsg *interfaces.ErrorMessage, downstreamCommitted bool) bool {
+	if s == nil || s.original == nil || errMsg == nil || downstreamCommitted {
+		return false
+	}
+	s.surfaceOriginal = true
+	log.Infof(
+		"responses websocket: pinned quota failover replay failed id=%s status=%d error=%v; returning the quota error of auth=%s",
+		s.sessionID,
+		responsesWebsocketErrorStatus(errMsg),
+		errMsg.Error,
+		s.pinnedAuthID,
+	)
+	return true
 }
 
 // decide reports whether errMsg must be withheld from the client and whether the
-// turn must be replayed on another credential.
-//
-// The first quota error of the pinned credential starts the replay when an
-// alternative credential exists. An error of that replay is withheld as well, so
-// the caller can answer with the original quota error instead of an error that
-// only describes the alternative credential.
+// turn must be replayed on another credential. The first quota error of the
+// pinned credential starts the replay when an alternative credential exists.
 func (s *responsesWebsocketPinnedQuotaFailover) decide(
 	ctx context.Context,
 	h *OpenAIResponsesAPIHandler,
 	errMsg *interfaces.ErrorMessage,
-	modelName string,
-	requestJSON []byte,
-	pinnedAuthID string,
-	attemptedAuthID string,
-	downstreamCommitted bool,
+	attempt responsesWebsocketPinnedQuotaAttempt,
 ) (suppress bool, failover bool) {
-	if s == nil || errMsg == nil || errMsg.Error == nil || downstreamCommitted {
+	if s == nil || s.original != nil || errMsg == nil || errMsg.Error == nil || attempt.downstreamCommitted {
 		return false, false
-	}
-	if s.original != nil {
-		s.surfaceOriginal = true
-		return true, false
 	}
 	if h == nil || h.AuthManager == nil {
 		return false, false
@@ -58,43 +85,66 @@ func (s *responsesWebsocketPinnedQuotaFailover) decide(
 	if cfg := h.CurrentConfig(); cfg == nil || !cfg.CodexPinnedQuotaFailover {
 		return false, false
 	}
-	pinnedAuthID = strings.TrimSpace(pinnedAuthID)
-	if pinnedAuthID == "" || strings.TrimSpace(attemptedAuthID) != pinnedAuthID {
+	pinnedAuthID := strings.TrimSpace(attempt.pinnedAuthID)
+	attemptedAuthID := strings.TrimSpace(attempt.attemptedAuthID)
+	if !attempt.selectedAuthObserved {
+		// The conductor was restricted to the pinned credential, so a failure before
+		// any selection can only come from that credential.
+		attemptedAuthID = pinnedAuthID
+	}
+	if pinnedAuthID == "" || attemptedAuthID != pinnedAuthID {
 		return false, false
 	}
-	if responsesWebsocketErrorStatus(errMsg) != http.StatusTooManyRequests && !isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) {
+	status := responsesWebsocketErrorStatus(errMsg)
+	if status != http.StatusTooManyRequests && !isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) {
 		return false, false
 	}
-	proceed, gateErr := h.AuthManager.EvaluatePreOutputStreamFailoverQuotaGate(ctx, modelName, attemptedAuthID, errMsg.Error)
+	proceed, gateErr := h.AuthManager.EvaluatePreOutputStreamFailoverQuotaGate(ctx, attempt.modelName, pinnedAuthID, errMsg.Error)
 	if !proceed {
 		if gateErr != nil {
 			errMsg.Error = gateErr
 		}
 		return false, false
 	}
-	if !h.responsesWebsocketHasAlternativeReplayTarget(ctx, modelName, requestJSON, attemptedAuthID) {
+	if !h.responsesWebsocketHasAlternativeReplayTarget(ctx, attempt.modelName, attempt.requestJSON, pinnedAuthID) {
 		return false, false
 	}
 	original := *errMsg
 	s.original = &original
+	s.sessionID = attempt.sessionID
+	s.pinnedAuthID = pinnedAuthID
+	log.Infof("responses websocket: pinned quota failover id=%s auth=%s status=%d; replaying the turn on another credential", attempt.sessionID, pinnedAuthID, status)
 	return true, true
+}
+
+// failedAuthID returns the pinned credential the replay must exclude.
+func (s *responsesWebsocketPinnedQuotaFailover) failedAuthID() string {
+	if s == nil || s.original == nil {
+		return ""
+	}
+	return s.pinnedAuthID
 }
 
 // writeOriginal answers the turn with the pinned credential's quota error after
 // the replay on another credential failed before any output. That error carries
-// the reset time the client needs; the replay's own error does not.
+// the reset time the client needs; the replay's own error does not. An error
+// that arrived as an upstream event is forwarded as that event.
 func (s *responsesWebsocketPinnedQuotaFailover) writeOriginal(
 	c *gin.Context,
 	writer *responsesWebsocketWriter,
 	wsTimelineLog websocketTimelineAppender,
-	sessionID string,
 ) error {
 	markAPIResponseTimestamp(c)
-	errorPayload, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, wsTimelineLog, s.original, nil)
+	var upstreamPayload []byte
+	var payloadErr *responsesWebsocketPayloadError
+	if errors.As(s.original.Error, &payloadErr) && payloadErr != nil {
+		upstreamPayload = payloadErr.payload
+	}
+	errorPayload, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, wsTimelineLog, s.original, upstreamPayload)
 	if wrote {
 		log.Infof(
 			"responses websocket: downstream_out id=%s type=%d event=%s payload=%s",
-			sessionID,
+			s.sessionID,
 			websocket.TextMessage,
 			websocketPayloadEventType(errorPayload),
 			websocketPayloadPreview(errorPayload),

@@ -37,6 +37,10 @@ type httpUpstreamQuotaFailoverFixture struct {
 	authAExhausted           atomic.Bool
 	authAExhaustsAfterOutput atomic.Bool
 	authBRejects             atomic.Bool
+	authAFailsWithServerErr  atomic.Bool
+	authAQuotaEvent          atomic.Bool
+	authBEndsWithoutResponse atomic.Bool
+	authBFailsAfterOutput    atomic.Bool
 	authACalls               atomic.Int32
 	authBCalls               atomic.Int32
 
@@ -49,10 +53,29 @@ const (
 	httpUpstreamUsageLimitBody  = `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"team","resets_in_seconds":2168}}`
 	httpUpstreamUsageLimitEvent = `{"type":"response.failed","response":{"id":"resp-a-partial","status":"failed","error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"team","resets_in_seconds":2168}}}`
 	httpUpstreamRefusalBody     = `{"error":{"type":"invalid_request_error","message":"The encrypted content could not be verified."}}`
+	httpUpstreamServerErrorBody = `{"error":{"type":"server_error","message":"upstream broke"}}`
+	// httpUpstreamUsageLimitErrorEvent is a usage limit reported as an in-stream
+	// error event of a 200 response instead of an HTTP 429.
+	httpUpstreamUsageLimitErrorEvent = `{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"team","resets_in_seconds":2168}}`
+	httpUpstreamServerErrorEvent     = `{"type":"response.failed","response":{"id":"resp-b-partial","status":"failed","error":{"type":"server_error","message":"upstream broke after output"}}}`
 )
+
+// httpUpstreamQuotaFailoverOptions adjusts the fixture for one test.
+type httpUpstreamQuotaFailoverOptions struct {
+	pinnedQuotaFailover bool
+	disableCooling      bool
+	singleCredential    bool
+	wrapSelector        func(coreauth.Selector) coreauth.Selector
+}
 
 func newHTTPUpstreamQuotaFailoverFixture(t *testing.T, pinnedQuotaFailover bool) *httpUpstreamQuotaFailoverFixture {
 	t.Helper()
+	return newHTTPUpstreamQuotaFailoverFixtureWithOptions(t, httpUpstreamQuotaFailoverOptions{pinnedQuotaFailover: pinnedQuotaFailover})
+}
+
+func newHTTPUpstreamQuotaFailoverFixtureWithOptions(t *testing.T, options httpUpstreamQuotaFailoverOptions) *httpUpstreamQuotaFailoverFixture {
+	t.Helper()
+	pinnedQuotaFailover := options.pinnedQuotaFailover
 	gin.SetMode(gin.TestMode)
 
 	f := &httpUpstreamQuotaFailoverFixture{t: t, authBodies: make(map[string][][]byte)}
@@ -100,14 +123,35 @@ func newHTTPUpstreamQuotaFailoverFixture(t *testing.T, pinnedQuotaFailover bool)
 				)
 				return
 			}
+			if f.authAQuotaEvent.Load() {
+				writeEvents(w, httpUpstreamUsageLimitErrorEvent)
+				return
+			}
 			if f.authAExhausted.Load() {
 				writeJSON(w, http.StatusTooManyRequests, httpUpstreamUsageLimitBody)
+				return
+			}
+			if f.authAFailsWithServerErr.Load() {
+				writeJSON(w, http.StatusInternalServerError, httpUpstreamServerErrorBody)
 				return
 			}
 		} else {
 			turn = f.authBCalls.Add(1)
 			if f.authBRejects.Load() {
 				writeJSON(w, http.StatusBadRequest, httpUpstreamRefusalBody)
+				return
+			}
+			if f.authBEndsWithoutResponse.Load() {
+				writeEvents(w)
+				return
+			}
+			if f.authBFailsAfterOutput.Load() {
+				writeEvents(w,
+					`{"type":"response.created","response":{"id":"resp-b-partial","status":"in_progress","output":[]}}`,
+					`{"type":"response.output_item.added","output_index":0,"item":{"id":"msg-b-partial","type":"message","status":"in_progress","role":"assistant","content":[]}}`,
+					`{"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"msg-b-partial","delta":"partial-from-b"}`,
+					httpUpstreamServerErrorEvent,
+				)
 				return
 			}
 		}
@@ -121,13 +165,17 @@ func newHTTPUpstreamQuotaFailoverFixture(t *testing.T, pinnedQuotaFailover bool)
 
 	// Retry, cooldown and bootstrap settings match the deployment under study.
 	cfg := &config.Config{
-		DisableCooling:      false,
+		DisableCooling:      options.disableCooling,
 		RequestRetry:        1,
 		MaxRetryCredentials: 0,
 		Codex:               config.CodexConfig{StreamBootstrapBuffering: true, PinnedQuotaFailover: pinnedQuotaFailover},
 	}
 	cfg.SDKConfig.CodexPinnedQuotaFailover = pinnedQuotaFailover
-	manager := coreauth.NewManager(nil, coreauth.NewSessionAffinitySelector(&coreauth.RoundRobinSelector{}), nil)
+	var selector coreauth.Selector = coreauth.NewSessionAffinitySelector(&coreauth.RoundRobinSelector{})
+	if options.wrapSelector != nil {
+		selector = options.wrapSelector(selector)
+	}
+	manager := coreauth.NewManager(nil, selector, nil)
 	manager.SetConfig(cfg)
 	manager.SetRetryConfig(cfg.RequestRetry, 0, cfg.MaxRetryCredentials)
 	manager.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(cfg))
@@ -136,10 +184,14 @@ func newHTTPUpstreamQuotaFailoverFixture(t *testing.T, pinnedQuotaFailover bool)
 	f.modelName = "codex-http-upstream-quota-" + strings.NewReplacer("/", "-", "=", "-").Replace(t.Name())
 	f.authAID = "auth-a-" + f.modelName
 	f.authBID = "auth-b-" + f.modelName
-	for _, spec := range []struct{ id, key, priority string }{
+	specs := []struct{ id, key, priority string }{
 		{id: f.authAID, key: "key-a", priority: "2"},
 		{id: f.authBID, key: "key-b", priority: "1"},
-	} {
+	}
+	if options.singleCredential {
+		specs = specs[:1]
+	}
+	for _, spec := range specs {
 		if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
 			ID:       spec.id,
 			Provider: "codex",

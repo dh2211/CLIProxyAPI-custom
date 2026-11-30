@@ -1110,6 +1110,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			var failoverInPlace bool
 			var downstreamCommitted atomic.Bool
 			replayPinnedAuthFailure := func(errMsg *interfaces.ErrorMessage) bool {
+				if pinnedQuotaFailover.withholdReplayError(errMsg, downstreamCommitted.Load()) {
+					return true
+				}
 				if cliproxyexecutor.IsUpstreamWebsocketTurnError(errMsg.Error) {
 					// The upstream websocket was lost: tell the client, keep its socket open, and
 					// fence the input it sent before the loss. A refused continuation is not a loss.
@@ -1131,7 +1134,13 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				}
 				if !nativeWebsocketPassthrough {
 					var suppress bool
-					suppress, failoverInPlace = pinnedQuotaFailover.decide(cliCtx, h, errMsg, modelName, requestJSON, executionAuthID, lastAttemptedAuthID, downstreamCommitted.Load())
+					suppress, failoverInPlace = pinnedQuotaFailover.decide(cliCtx, h, errMsg, responsesWebsocketPinnedQuotaAttempt{
+						sessionID: passthroughSessionID, modelName: modelName, requestJSON: requestJSON, pinnedAuthID: executionAuthID,
+						attemptedAuthID: lastAttemptedAuthID, selectedAuthObserved: selectedAuthObserved, downstreamCommitted: downstreamCommitted.Load(),
+					})
+					if failoverInPlace {
+						lastAttemptedAuthID = pinnedQuotaFailover.failedAuthID()
+					}
 					return suppress
 				}
 				if !nativeWebsocketPassthrough || !pinnedAuthAttempted {
@@ -1205,6 +1214,10 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				}
 				return
 			}
+			if forwardErrMsg != nil && pinnedQuotaFailover.surfaceOriginal {
+				wsTerminateErr = pinnedQuotaFailover.writeOriginal(c, writer, wsTimelineLog)
+				return
+			}
 			if forwardErrMsg != nil && cliproxyexecutor.IsUpstreamWebsocketTurnError(forwardErrMsg.Error) {
 				if lossWriteErr != nil {
 					wsTerminateErr = lossWriteErr
@@ -1220,10 +1233,6 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				break
 			}
 			if forwardErrMsg != nil {
-				if pinnedQuotaFailover.surfaceOriginal {
-					wsTerminateErr = pinnedQuotaFailover.writeOriginal(c, writer, wsTimelineLog, passthroughSessionID)
-					return
-				}
 				if failoverInPlace {
 					retriedPinnedFailover = true
 					if lastAttemptedAuthID != "" {

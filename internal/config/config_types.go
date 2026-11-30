@@ -365,8 +365,9 @@ type CodexConfig struct {
 	StreamBootstrapTimeout string `yaml:"stream-bootstrap-timeout,omitempty" json:"stream-bootstrap-timeout,omitempty"`
 	// OrphanDelegationCompatibility enables opt-in compatibility for orphan Codex delegation outputs.
 	OrphanDelegationCompatibility bool `yaml:"orphan-delegation-compatibility" json:"orphan-delegation-compatibility"`
-	// PinnedQuotaFailover lets a downstream Responses websocket turn that is pinned to one credential
-	// retry once on another credential when the pinned credential reports a quota error before any output.
+	// PinnedQuotaFailover lets a downstream Responses websocket turn that is pinned to one credential and
+	// is not a native upstream websocket passthrough retry once on another credential when the pinned
+	// credential reports a quota or cooldown error before any output.
 	PinnedQuotaFailover bool `yaml:"pinned-quota-failover" json:"pinned-quota-failover"`
 	// ModelLevelCooling scopes Codex usage_limit_reached quota cooldowns to the requested model
 	// rather than cooling down the entire credential across all sibling models.
