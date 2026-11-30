@@ -3,7 +3,6 @@ package openai
 import (
 	"context"
 	"errors"
-	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -57,11 +56,11 @@ func (s *responsesWebsocketPinnedQuotaFailover) withholdReplayError(errMsg *inte
 		return false
 	}
 	s.surfaceOriginal = true
+	// The replay's error text is already in the request log; keep this line short.
 	log.Infof(
-		"responses websocket: pinned quota failover replay failed id=%s status=%d error=%v; returning the quota error of auth=%s",
+		"responses websocket: pinned quota failover replay failed id=%s status=%d; returning the quota error of auth=%s",
 		s.sessionID,
 		responsesWebsocketErrorStatus(errMsg),
-		errMsg.Error,
 		s.pinnedAuthID,
 	)
 	return true
@@ -95,10 +94,12 @@ func (s *responsesWebsocketPinnedQuotaFailover) decide(
 	if pinnedAuthID == "" || attemptedAuthID != pinnedAuthID {
 		return false, false
 	}
-	status := responsesWebsocketErrorStatus(errMsg)
-	if status != http.StatusTooManyRequests && !isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) {
+	// Only a quota or cooldown error says the pinned credential cannot serve the
+	// turn now. Other 429s, such as a concurrency limit, pass and keep the pin.
+	if !isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) {
 		return false, false
 	}
+	status := responsesWebsocketErrorStatus(errMsg)
 	proceed, gateErr := h.AuthManager.EvaluatePreOutputStreamFailoverQuotaGate(ctx, attempt.modelName, pinnedAuthID, errMsg.Error)
 	if !proceed {
 		if gateErr != nil {

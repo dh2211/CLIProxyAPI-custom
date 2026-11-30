@@ -65,7 +65,12 @@ type httpUpstreamQuotaFailoverOptions struct {
 	pinnedQuotaFailover bool
 	disableCooling      bool
 	singleCredential    bool
-	wrapSelector        func(coreauth.Selector) coreauth.Selector
+	// compatModel registers the model as a compat model, which makes the proxy run
+	// compaction_trigger turns locally.
+	compatModel bool
+	// requestRetry overrides the default request-retry of 1 when positive.
+	requestRetry int
+	wrapSelector func(coreauth.Selector) coreauth.Selector
 }
 
 func newHTTPUpstreamQuotaFailoverFixture(t *testing.T, pinnedQuotaFailover bool) *httpUpstreamQuotaFailoverFixture {
@@ -166,7 +171,7 @@ func newHTTPUpstreamQuotaFailoverFixtureWithOptions(t *testing.T, options httpUp
 	// Retry, cooldown and bootstrap settings match the deployment under study.
 	cfg := &config.Config{
 		DisableCooling:      options.disableCooling,
-		RequestRetry:        1,
+		RequestRetry:        max(options.requestRetry, 1),
 		MaxRetryCredentials: 0,
 		Codex:               config.CodexConfig{StreamBootstrapBuffering: true, PinnedQuotaFailover: pinnedQuotaFailover},
 	}
@@ -184,6 +189,11 @@ func newHTTPUpstreamQuotaFailoverFixtureWithOptions(t *testing.T, options httpUp
 	f.modelName = "codex-http-upstream-quota-" + strings.NewReplacer("/", "-", "=", "-").Replace(t.Name())
 	f.authAID = "auth-a-" + f.modelName
 	f.authBID = "auth-b-" + f.modelName
+	if options.compatModel {
+		for _, key := range []string{"key-a", "key-b"} {
+			cfg.CodexKey = append(cfg.CodexKey, config.CodexKey{APIKey: key, BaseURL: upstream.URL, Models: []config.CodexModel{{Name: f.modelName, IsCompat: true}}})
+		}
+	}
 	specs := []struct{ id, key, priority string }{
 		{id: f.authAID, key: "key-a", priority: "2"},
 		{id: f.authBID, key: "key-b", priority: "1"},
@@ -204,7 +214,7 @@ func newHTTPUpstreamQuotaFailoverFixtureWithOptions(t *testing.T, options httpUp
 		}); errRegister != nil {
 			t.Fatal(errRegister)
 		}
-		registry.GetGlobalRegistry().RegisterClient(spec.id, "codex", []*registry.ModelInfo{{ID: f.modelName}})
+		registry.GetGlobalRegistry().RegisterClient(spec.id, "codex", []*registry.ModelInfo{{ID: f.modelName, IsCompat: options.compatModel}})
 		id := spec.id
 		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
 	}

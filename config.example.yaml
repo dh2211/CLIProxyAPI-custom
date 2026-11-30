@@ -534,10 +534,13 @@ upstream:
     orphan-delegation-compatibility: false
     # When true, a downstream Responses WebSocket turn that is pinned to one credential (for example
     # after a compaction) retries once on another credential when the pinned credential reports a
-    # quota or cooldown error (HTTP 429, usage_limit_reached) before any output reached the client.
-    # Applies to every turn that is not a native upstream WebSocket passthrough (the proxy then holds
-    # the full transcript), which includes all turns of credentials without upstream WebSockets. If
-    # the retry also fails before output, the client receives the pinned credential's quota error.
+    # quota or cooldown error (usage_limit_reached, or a 429 that put it into cooldown) before any
+    # output reached the client. Other 429s, such as a concurrency limit, keep the pin. Applies to
+    # every turn that is not a native upstream WebSocket passthrough (the proxy then holds the full
+    # transcript), which includes all turns of credentials without upstream WebSockets. If the retry
+    # also fails before output, the client receives the pinned credential's quota error. With Codex
+    # scheduler continuity (a continuity scheduler plugin, or Home), the scheduler's decision and the
+    # request-retry budget still apply: no retry happens when it ends the request.
     # Default: false
     pinned-quota-failover: false
     # When true, scope Codex usage_limit_reached quota cooldowns to the requested model rather
