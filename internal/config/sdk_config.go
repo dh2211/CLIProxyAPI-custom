@@ -93,6 +93,9 @@ type SDKConfig struct {
 	// CodexOrphanDelegationCompatibility mirrors the provider-wide runtime setting for API handlers.
 	CodexOrphanDelegationCompatibility bool `yaml:"-" json:"-"`
 
+	// CodexPinnedQuotaFailover mirrors the provider-wide runtime setting for API handlers.
+	CodexPinnedQuotaFailover bool `yaml:"-" json:"-"`
+
 	// ClaudeCode configures Claude Code compatibility behavior.
 	ClaudeCode ClaudeCodeConfig `yaml:"claude-code" json:"claude-code"`
 

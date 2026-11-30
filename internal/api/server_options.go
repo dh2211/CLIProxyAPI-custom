@@ -47,6 +47,7 @@ func effectiveSDKConfig(cfg *config.Config) *config.SDKConfig {
 	}
 	sdkCfg := cfg.SDKConfig
 	sdkCfg.CodexOrphanDelegationCompatibility = cfg.Codex.OrphanDelegationCompatibility
+	sdkCfg.CodexPinnedQuotaFailover = cfg.Codex.PinnedQuotaFailover
 	sdkCfg.CodexResponseSteering = cfg.Codex.ResponseSteering
 	if cfg.CommercialMode {
 		sdkCfg.RequestLog = false

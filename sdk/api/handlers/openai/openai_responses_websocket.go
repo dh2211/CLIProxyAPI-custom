@@ -1005,6 +1005,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 
 		var excludedAuthIDs []string
 		retriedPinnedFailover := false
+		var pinnedQuotaFailover responsesWebsocketPinnedQuotaFailover
 		var lastAttemptedAuthID string
 		var attemptedUpstreamMode string
 		var selectedAuthObserved bool
@@ -1128,6 +1129,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				if coreauth.IsContinuityTerminatedError(errMsg.Error) {
 					return false
 				}
+				if !nativeWebsocketPassthrough {
+					var suppress bool
+					suppress, failoverInPlace = pinnedQuotaFailover.decide(cliCtx, h, errMsg, modelName, requestJSON, executionAuthID, lastAttemptedAuthID, downstreamCommitted.Load())
+					return suppress
+				}
 				if !nativeWebsocketPassthrough || !pinnedAuthAttempted {
 					return false
 				}
@@ -1214,6 +1220,10 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				break
 			}
 			if forwardErrMsg != nil {
+				if pinnedQuotaFailover.surfaceOriginal {
+					wsTerminateErr = pinnedQuotaFailover.writeOriginal(c, writer, wsTimelineLog, passthroughSessionID)
+					return
+				}
 				if failoverInPlace {
 					retriedPinnedFailover = true
 					if lastAttemptedAuthID != "" {
