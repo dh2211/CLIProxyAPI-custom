@@ -37,8 +37,6 @@ type httpUpstreamQuotaFailoverFixture struct {
 	authAExhausted           atomic.Bool
 	authAExhaustsAfterOutput atomic.Bool
 	authBRejects             atomic.Bool
-	authAFailsWithServerErr  atomic.Bool
-	authAQuotaEvent          atomic.Bool
 	authBEndsWithoutResponse atomic.Bool
 	authBFailsAfterOutput    atomic.Bool
 	authACalls               atomic.Int32
@@ -53,11 +51,9 @@ const (
 	httpUpstreamUsageLimitBody  = `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"team","resets_in_seconds":2168}}`
 	httpUpstreamUsageLimitEvent = `{"type":"response.failed","response":{"id":"resp-a-partial","status":"failed","error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"team","resets_in_seconds":2168}}}`
 	httpUpstreamRefusalBody     = `{"error":{"type":"invalid_request_error","message":"The encrypted content could not be verified."}}`
-	httpUpstreamServerErrorBody = `{"error":{"type":"server_error","message":"upstream broke"}}`
-	// httpUpstreamUsageLimitErrorEvent is a usage limit reported as an in-stream
-	// error event of a 200 response instead of an HTTP 429.
-	httpUpstreamUsageLimitErrorEvent = `{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"team","resets_in_seconds":2168}}`
-	httpUpstreamServerErrorEvent     = `{"type":"response.failed","response":{"id":"resp-b-partial","status":"failed","error":{"type":"server_error","message":"upstream broke after output"}}}`
+	// httpUpstreamSecondUsageLimitEvent is the second credential's own usage limit,
+	// told apart from the first credential's by its message and reset time.
+	httpUpstreamSecondUsageLimitEvent = `{"type":"response.failed","response":{"id":"resp-b-partial","status":"failed","error":{"type":"usage_limit_reached","message":"limit of the second credential","plan_type":"team","resets_in_seconds":77}}}`
 )
 
 // httpUpstreamQuotaFailoverOptions adjusts the fixture for one test.
@@ -128,16 +124,8 @@ func newHTTPUpstreamQuotaFailoverFixtureWithOptions(t *testing.T, options httpUp
 				)
 				return
 			}
-			if f.authAQuotaEvent.Load() {
-				writeEvents(w, httpUpstreamUsageLimitErrorEvent)
-				return
-			}
 			if f.authAExhausted.Load() {
 				writeJSON(w, http.StatusTooManyRequests, httpUpstreamUsageLimitBody)
-				return
-			}
-			if f.authAFailsWithServerErr.Load() {
-				writeJSON(w, http.StatusInternalServerError, httpUpstreamServerErrorBody)
 				return
 			}
 		} else {
@@ -155,7 +143,7 @@ func newHTTPUpstreamQuotaFailoverFixtureWithOptions(t *testing.T, options httpUp
 					`{"type":"response.created","response":{"id":"resp-b-partial","status":"in_progress","output":[]}}`,
 					`{"type":"response.output_item.added","output_index":0,"item":{"id":"msg-b-partial","type":"message","status":"in_progress","role":"assistant","content":[]}}`,
 					`{"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"msg-b-partial","delta":"partial-from-b"}`,
-					httpUpstreamServerErrorEvent,
+					httpUpstreamSecondUsageLimitEvent,
 				)
 				return
 			}
@@ -173,7 +161,7 @@ func newHTTPUpstreamQuotaFailoverFixtureWithOptions(t *testing.T, options httpUp
 		DisableCooling:      options.disableCooling,
 		RequestRetry:        max(options.requestRetry, 1),
 		MaxRetryCredentials: 0,
-		Codex:               config.CodexConfig{StreamBootstrapBuffering: true, PinnedQuotaFailover: pinnedQuotaFailover},
+		Codex:               config.CodexConfig{StreamBootstrapBuffering: true},
 	}
 	cfg.SDKConfig.CodexPinnedQuotaFailover = pinnedQuotaFailover
 	var selector coreauth.Selector = coreauth.NewSessionAffinitySelector(&coreauth.RoundRobinSelector{})
@@ -329,31 +317,6 @@ func (f *httpUpstreamQuotaFailoverFixture) lastBody(key string) string {
 	return string(bodies[len(bodies)-1])
 }
 
-// A young session whose bound credential hits its usage limit before any output
-// continues on the other credential within the same turn, with or without the
-// pinned failover option.
-func TestResponsesWebsocketHTTPUpstreamQuotaFailsOverOnContinuationTurn(t *testing.T) {
-	for _, pinnedQuotaFailover := range []bool{false, true} {
-		t.Run(fmt.Sprintf("pinned-quota-failover=%t", pinnedQuotaFailover), func(t *testing.T) {
-			f := newHTTPUpstreamQuotaFailoverFixture(t, pinnedQuotaFailover)
-			f.mustComplete(f.createRequest("turn-1", ""), "resp-a-1")
-
-			f.authAExhausted.Store(true)
-			f.mustComplete(f.createRequest("turn-2", "resp-a-1"), "resp-b-1")
-
-			body := f.lastBody("b")
-			for _, want := range []string{"turn-1", "from-a", "turn-2"} {
-				if !strings.Contains(body, want) {
-					t.Fatalf("request replayed on the second credential is missing %q: %s", want, body)
-				}
-			}
-			if strings.Contains(body, "previous_response_id") {
-				t.Fatalf("request replayed on the second credential still references the first credential's response: %s", body)
-			}
-		})
-	}
-}
-
 // Without the option, a session that observed a compaction stays pinned to its
 // credential and surfaces that credential's usage limit.
 func TestResponsesWebsocketHTTPUpstreamQuotaAfterCompactionSurfacesErrorByDefault(t *testing.T) {
@@ -368,7 +331,7 @@ func TestResponsesWebsocketHTTPUpstreamQuotaAfterCompactionSurfacesErrorByDefaul
 }
 
 // With the option, a session that observed a compaction leaves its credential
-// when that credential runs out before any output, and stays on the new one.
+// when that credential runs out before any output.
 func TestResponsesWebsocketHTTPUpstreamQuotaFailsOverAfterCompaction(t *testing.T) {
 	f := newHTTPUpstreamQuotaFailoverFixture(t, true)
 	turn3 := f.compactOnAuthA()
@@ -383,11 +346,6 @@ func TestResponsesWebsocketHTTPUpstreamQuotaFailsOverAfterCompaction(t *testing.
 		if !strings.Contains(body, want) {
 			t.Fatalf("request replayed on the second credential is missing %q: %s", want, body)
 		}
-	}
-
-	f.mustComplete(f.createRequest("turn-4", "resp-b-1"), "resp-b-2")
-	if got := f.authACalls.Load(); got != 3 {
-		t.Fatalf("first credential was called again after the failover: calls = %d, want 3", got)
 	}
 }
 

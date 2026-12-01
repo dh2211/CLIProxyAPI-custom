@@ -1135,11 +1135,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				if !nativeWebsocketPassthrough {
 					var suppress bool
 					suppress, failoverInPlace = pinnedQuotaFailover.decide(cliCtx, h, errMsg, responsesWebsocketPinnedQuotaAttempt{
-						sessionID: passthroughSessionID, modelName: modelName, requestJSON: requestJSON, pinnedAuthID: executionAuthID,
-						attemptedAuthID: lastAttemptedAuthID, selectedAuthObserved: selectedAuthObserved, downstreamCommitted: downstreamCommitted.Load(),
+						sessionID: passthroughSessionID, modelName: modelName, requestJSON: requestJSON,
+						pinnedAuthID: executionAuthID, downstreamCommitted: downstreamCommitted.Load(),
 					})
 					if failoverInPlace {
-						lastAttemptedAuthID = pinnedQuotaFailover.failedAuthID()
+						lastAttemptedAuthID = executionAuthID
 					}
 					return suppress
 				}

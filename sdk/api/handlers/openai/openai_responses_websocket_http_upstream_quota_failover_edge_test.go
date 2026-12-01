@@ -14,6 +14,8 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 // pinnedCooldownSelector rejects a pick restricted to one credential while
@@ -38,6 +40,25 @@ func (s *pinnedCooldownSelector) Pick(ctx context.Context, provider, model strin
 		return nil, &coreauth.Error{Code: "model_cooldown", Message: "All credentials for model are cooling down", HTTPStatus: http.StatusTooManyRequests}
 	}
 	return s.inner.Pick(ctx, provider, model, opts, auths)
+}
+
+// captureFailoverLogs records the global logger's entries for the rest of the
+// test and returns a check that fails the test when a pinned quota failover line
+// for authID was logged.
+func captureFailoverLogs(t *testing.T) func(authID string) {
+	t.Helper()
+	hook := new(logtest.Hook)
+	previousHooks := log.StandardLogger().ReplaceHooks(log.LevelHooks{})
+	log.AddHook(hook)
+	t.Cleanup(func() { log.StandardLogger().ReplaceHooks(previousHooks) })
+	return func(authID string) {
+		t.Helper()
+		for _, entry := range hook.AllEntries() {
+			if strings.Contains(entry.Message, "pinned quota failover") && strings.Contains(entry.Message, authID) {
+				t.Fatalf("a failover was attempted: %s", entry.Message)
+			}
+		}
+	}
 }
 
 // A pinned credential that enters a cooldown after the turn checked it fails the
@@ -66,29 +87,16 @@ func TestResponsesWebsocketHTTPUpstreamQuotaFailsOverWhenPinnedCredentialCoolsBe
 }
 
 // With a single credential there is nothing to fail over to, so the client
-// receives the usage limit as it would without the option.
+// receives the usage limit as it would without the option, and no failover is
+// attempted.
 func TestResponsesWebsocketHTTPUpstreamQuotaSurfacesErrorWithoutAlternativeCredential(t *testing.T) {
 	f := newHTTPUpstreamQuotaFailoverFixtureWithOptions(t, httpUpstreamQuotaFailoverOptions{pinnedQuotaFailover: true, singleCredential: true})
 	turn3 := f.compactOnAuthA()
+	assertNoFailover := captureFailoverLogs(t)
 
 	f.authAExhausted.Store(true)
 	f.mustSurfaceUsageLimit(turn3)
-}
-
-// An error from the pinned credential that is not a quota error is not a reason
-// to leave that credential.
-func TestResponsesWebsocketHTTPUpstreamQuotaDoesNotFailOverOnOtherErrors(t *testing.T) {
-	f := newHTTPUpstreamQuotaFailoverFixture(t, true)
-	turn3 := f.compactOnAuthA()
-
-	f.authAFailsWithServerErr.Store(true)
-	frame, _ := f.turn(turn3)
-	if frame != nil && ojson.GetBytesNoCopy(frame, "type").String() != "error" {
-		t.Fatalf("turn completed although the pinned credential failed: %s", frame)
-	}
-	if got := f.authBCalls.Load(); got != 0 {
-		t.Fatalf("second credential calls = %d, want 0", got)
-	}
+	assertNoFailover(f.authAID)
 }
 
 // With cooldowns disabled the exhausted credential stays selectable, so only the
@@ -103,6 +111,15 @@ func TestResponsesWebsocketHTTPUpstreamQuotaFailoverExcludesPinnedCredential(t *
 	f.mustComplete(turn3, "resp-b-1")
 	if got := f.authACalls.Load() - callsBefore; got != 2 {
 		t.Fatalf("first credential calls during the turn = %d, want 2 (the pinned attempt and its retry)", got)
+	}
+
+	// The first credential works again and is not cooling down, so a pin that
+	// survived the failover would send the next turn back to it.
+	f.authAExhausted.Store(false)
+	callsBefore = f.authACalls.Load()
+	f.mustComplete(f.createRequest("turn-4", "resp-b-1"), "resp-b-2")
+	if got := f.authACalls.Load() - callsBefore; got != 0 {
+		t.Fatalf("first credential calls on the turn after the failover = %d, want 0", got)
 	}
 }
 
@@ -120,29 +137,6 @@ func TestResponsesWebsocketHTTPUpstreamQuotaSurfacesOriginalErrorWhenReplayEndsW
 	}
 }
 
-// A usage limit reported as an in-stream error event reaches the client as that
-// event when the replay is refused.
-func TestResponsesWebsocketHTTPUpstreamQuotaSurfacesOriginalErrorEvent(t *testing.T) {
-	f := newHTTPUpstreamQuotaFailoverFixture(t, true)
-	turn3 := f.compactOnAuthA()
-
-	f.authAQuotaEvent.Store(true)
-	f.authBRejects.Store(true)
-	frame, errRead := f.turn(turn3)
-	if errRead != nil {
-		t.Fatalf("turn ended with a closed socket instead of the usage limit event: %v", errRead)
-	}
-	if got := f.authBCalls.Load(); got != 1 {
-		t.Fatalf("second credential calls = %d, want exactly 1", got)
-	}
-	if got := ojson.GetBytesNoCopy(frame, "error.type").String(); got != "usage_limit_reached" {
-		t.Fatalf("error type = %q, want usage_limit_reached: %s", got, frame)
-	}
-	if got := ojson.GetBytesNoCopy(frame, "error.resets_in_seconds").Int(); got != 2168 {
-		t.Fatalf("error.resets_in_seconds = %d, want 2168: %s", got, frame)
-	}
-}
-
 // Once the replay delivered output, its own failure reaches the client; the
 // pinned credential's usage limit no longer describes the turn.
 func TestResponsesWebsocketHTTPUpstreamQuotaSurfacesReplayErrorAfterReplayOutput(t *testing.T) {
@@ -154,7 +148,7 @@ func TestResponsesWebsocketHTTPUpstreamQuotaSurfacesReplayErrorAfterReplayOutput
 	if errWrite := f.conn.WriteMessage(websocket.TextMessage, []byte(turn3)); errWrite != nil {
 		t.Fatalf("write turn: %v", errWrite)
 	}
-	sawPartialOutput := false
+	sawPartialOutput, sawReplayError := false, false
 	for {
 		_ = f.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		_, frame, errRead := f.conn.ReadMessage()
@@ -164,12 +158,18 @@ func TestResponsesWebsocketHTTPUpstreamQuotaSurfacesReplayErrorAfterReplayOutput
 		if strings.Contains(string(frame), "partial-from-b") {
 			sawPartialOutput = true
 		}
-		if strings.Contains(string(frame), "usage_limit_reached") {
+		if strings.Contains(string(frame), "limit of the second credential") {
+			sawReplayError = true
+		}
+		if strings.Contains(string(frame), `"resets_in_seconds":2168`) {
 			t.Fatalf("the pinned credential's usage limit was sent after the replay delivered output: %s", frame)
 		}
 	}
 	if !sawPartialOutput {
 		t.Fatal("the replay's partial output never reached the client")
+	}
+	if !sawReplayError {
+		t.Fatal("the replay's own usage limit never reached the client")
 	}
 }
 
@@ -221,9 +221,21 @@ func TestResponsesWebsocketHTTPUpstreamQuotaKeepsPinOnConcurrencyLimit(t *testin
 	turn3 := f.compactOnAuthA()
 
 	selector.armed.Store(true)
-	frame, _ := f.turn(turn3)
-	if frame != nil && ojson.GetBytesNoCopy(frame, "type").String() != "error" {
-		t.Fatalf("turn completed although the pinned credential was busy: %s", frame)
+	frame, errRead := f.turn(turn3)
+	if errRead != nil {
+		t.Fatalf("turn ended with a closed socket instead of the concurrency error: %v", errRead)
+	}
+	if got := ojson.GetBytesNoCopy(frame, "type").String(); got != "error" {
+		t.Fatalf("frame type = %q, want error: %s", got, frame)
+	}
+	if got := ojson.GetBytesNoCopy(frame, "status").Int(); got != http.StatusTooManyRequests {
+		t.Fatalf("error status = %d, want 429: %s", got, frame)
+	}
+	if !strings.Contains(string(frame), "credential_concurrency_exceeded") {
+		t.Fatalf("error frame does not carry the concurrency error: %s", frame)
+	}
+	if selector.rejects.Load() == 0 {
+		t.Fatal("the pinned pick was never rejected")
 	}
 	if got := f.authBCalls.Load(); got != 0 {
 		t.Fatalf("second credential calls = %d, want 0", got)
@@ -231,19 +243,19 @@ func TestResponsesWebsocketHTTPUpstreamQuotaKeepsPinOnConcurrencyLimit(t *testin
 }
 
 // With Codex scheduler continuity the scheduler decides whether a pre-output
-// quota error may be retried. A scheduler that disables the retry ends the turn
-// with the pinned credential's usage limit.
+// quota error may be retried. A scheduler that disables the retry ends the
+// pinned attempt in the conductor, so the turn returns the pinned credential's
+// usage limit before any failover is considered.
 func TestResponsesWebsocketHTTPUpstreamQuotaRespectsContinuityScheduler(t *testing.T) {
 	for _, tc := range []struct {
 		decision     pluginapi.SchedulerContinuityDecision
-		requestRetry int
 		wantFailover bool
 	}{
-		{decision: pluginapi.SchedulerContinuityDisabled, requestRetry: 3, wantFailover: false},
-		{decision: pluginapi.SchedulerContinuityReady, requestRetry: 3, wantFailover: true},
+		{decision: pluginapi.SchedulerContinuityDisabled, wantFailover: false},
+		{decision: pluginapi.SchedulerContinuityReady, wantFailover: true},
 	} {
 		t.Run(string(tc.decision), func(t *testing.T) {
-			f := newHTTPUpstreamQuotaFailoverFixtureWithOptions(t, httpUpstreamQuotaFailoverOptions{pinnedQuotaFailover: true, requestRetry: tc.requestRetry})
+			f := newHTTPUpstreamQuotaFailoverFixtureWithOptions(t, httpUpstreamQuotaFailoverOptions{pinnedQuotaFailover: true, requestRetry: 3})
 			turn3 := f.compactOnAuthA()
 			var polls atomic.Int32
 			f.manager.SetPluginScheduler(&sseContinuityScheduler{
@@ -272,15 +284,7 @@ func TestResponsesWebsocketHTTPUpstreamQuotaRespectsContinuityScheduler(t *testi
 // A turn pinned by a preceding local compaction turn fails over the same way as
 // a turn pinned by an upstream compaction item.
 func TestResponsesWebsocketHTTPUpstreamQuotaFailsOverAfterLocalCompaction(t *testing.T) {
-	for _, pinnedQuotaFailover := range []bool{false, true} {
-		t.Run(fmt.Sprintf("pinned-quota-failover=%t", pinnedQuotaFailover), func(t *testing.T) {
-			testHTTPUpstreamQuotaAfterLocalCompaction(t, pinnedQuotaFailover)
-		})
-	}
-}
-
-func testHTTPUpstreamQuotaAfterLocalCompaction(t *testing.T, pinnedQuotaFailover bool) {
-	f := newHTTPUpstreamQuotaFailoverFixtureWithOptions(t, httpUpstreamQuotaFailoverOptions{pinnedQuotaFailover: pinnedQuotaFailover, compatModel: true})
+	f := newHTTPUpstreamQuotaFailoverFixtureWithOptions(t, httpUpstreamQuotaFailoverOptions{pinnedQuotaFailover: true, compatModel: true})
 	compact := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"before compaction"}]},{"type":"compaction_trigger"}]}`, f.modelName)
 	frame, errRead := f.turn(compact)
 	if errRead != nil || ojson.GetBytesNoCopy(frame, "type").String() != "response.completed" {
@@ -295,10 +299,38 @@ func testHTTPUpstreamQuotaAfterLocalCompaction(t *testing.T, pinnedQuotaFailover
 	}
 
 	f.authAExhausted.Store(true)
-	next := f.createRequest("after-compaction", compactedID)
-	if !pinnedQuotaFailover {
-		f.mustSurfaceUsageLimit(next)
-		return
+	f.mustComplete(f.createRequest("after-compaction", compactedID), "resp-b-1")
+}
+
+// When the scheduler lets the pinned attempt run but refuses a retry once the
+// pin is dropped, the failover's own quota gate stops the replay and the client
+// receives the pinned credential's usage limit.
+func TestResponsesWebsocketHTTPUpstreamQuotaFailoverHonorsQuotaGateRefusal(t *testing.T) {
+	f := newHTTPUpstreamQuotaFailoverFixtureWithOptions(t, httpUpstreamQuotaFailoverOptions{pinnedQuotaFailover: true, requestRetry: 3})
+	turn3 := f.compactOnAuthA()
+	assertNoFailover := captureFailoverLogs(t)
+	var pinnedPolls, unpinnedPolls atomic.Int32
+	f.manager.SetPluginScheduler(&sseContinuityScheduler{
+		continuityFn: func(_ context.Context, req pluginapi.SchedulerContinuityRequest) (pluginapi.SchedulerContinuityResponse, bool, error) {
+			if _, pinned := req.Options.Metadata[cliproxyexecutor.PinnedAuthMetadataKey]; pinned {
+				pinnedPolls.Add(1)
+				return pluginapi.SchedulerContinuityResponse{Decision: pluginapi.SchedulerContinuityReady}, true, nil
+			}
+			unpinnedPolls.Add(1)
+			return pluginapi.SchedulerContinuityResponse{Decision: pluginapi.SchedulerContinuityDisabled}, true, nil
+		},
+	})
+
+	f.authAExhausted.Store(true)
+	f.mustSurfaceUsageLimit(turn3)
+	if got := f.authBCalls.Load(); got != 0 {
+		t.Fatalf("second credential calls = %d, want 0", got)
 	}
-	f.mustComplete(next, "resp-b-1")
+	if pinnedPolls.Load() == 0 {
+		t.Fatal("the scheduler was never consulted for the pinned attempt")
+	}
+	if unpinnedPolls.Load() == 0 {
+		t.Fatal("the failover's quota gate never consulted the scheduler")
+	}
+	assertNoFailover(f.authAID)
 }

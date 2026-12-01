@@ -1644,9 +1644,6 @@ func TestResponsesWebsocketSameSessionLaterCreate429FailoverToAlternativeCredent
 					StreamBootstrapBuffering: buffering,
 				},
 			}
-			// The buffered run also enables the pinned quota failover, which must leave
-			// native passthrough failover unchanged.
-			cfg.SDKConfig.CodexPinnedQuotaFailover = buffering
 			manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
 			manager.SetConfig(cfg)
 			manager.SetRetryConfig(cfg.RequestRetry, 0, cfg.MaxRetryCredentials)

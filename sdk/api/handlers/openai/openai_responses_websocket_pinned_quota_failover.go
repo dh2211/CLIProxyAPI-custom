@@ -2,8 +2,6 @@ package openai
 
 import (
 	"context"
-	"errors"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -37,14 +35,10 @@ type responsesWebsocketPinnedQuotaAttempt struct {
 	modelName   string
 	requestJSON []byte
 	// pinnedAuthID is the credential the turn was pinned to, empty when unpinned.
-	pinnedAuthID string
-	// attemptedAuthID is the credential the conductor reported as selected.
-	attemptedAuthID string
-	// selectedAuthObserved is false when the attempt failed before the conductor
-	// selected any credential, for example because the pinned credential entered
-	// a cooldown after the turn checked it.
-	selectedAuthObserved bool
-	downstreamCommitted  bool
+	// The conductor only ever selects the pinned credential, so any error of a
+	// pinned attempt, including one raised before selection, is that credential's.
+	pinnedAuthID        string
+	downstreamCommitted bool
 }
 
 // withholdReplayError reports whether an error of the replay on another
@@ -52,7 +46,7 @@ type responsesWebsocketPinnedQuotaAttempt struct {
 // credential's quota error instead. It must run before any other error handling,
 // because the replay can fail in ways that never reach decide.
 func (s *responsesWebsocketPinnedQuotaFailover) withholdReplayError(errMsg *interfaces.ErrorMessage, downstreamCommitted bool) bool {
-	if s == nil || s.original == nil || errMsg == nil || downstreamCommitted {
+	if s.original == nil || downstreamCommitted {
 		return false
 	}
 	s.surfaceOriginal = true
@@ -75,23 +69,10 @@ func (s *responsesWebsocketPinnedQuotaFailover) decide(
 	errMsg *interfaces.ErrorMessage,
 	attempt responsesWebsocketPinnedQuotaAttempt,
 ) (suppress bool, failover bool) {
-	if s == nil || s.original != nil || errMsg == nil || errMsg.Error == nil || attempt.downstreamCommitted {
-		return false, false
-	}
-	if h == nil || h.AuthManager == nil {
+	if s.original != nil || attempt.pinnedAuthID == "" || attempt.downstreamCommitted || h.AuthManager == nil {
 		return false, false
 	}
 	if cfg := h.CurrentConfig(); cfg == nil || !cfg.CodexPinnedQuotaFailover {
-		return false, false
-	}
-	pinnedAuthID := strings.TrimSpace(attempt.pinnedAuthID)
-	attemptedAuthID := strings.TrimSpace(attempt.attemptedAuthID)
-	if !attempt.selectedAuthObserved {
-		// The conductor was restricted to the pinned credential, so a failure before
-		// any selection can only come from that credential.
-		attemptedAuthID = pinnedAuthID
-	}
-	if pinnedAuthID == "" || attemptedAuthID != pinnedAuthID {
 		return false, false
 	}
 	// Only a quota or cooldown error says the pinned credential cannot serve the
@@ -99,49 +80,34 @@ func (s *responsesWebsocketPinnedQuotaFailover) decide(
 	if !isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) {
 		return false, false
 	}
-	status := responsesWebsocketErrorStatus(errMsg)
-	proceed, gateErr := h.AuthManager.EvaluatePreOutputStreamFailoverQuotaGate(ctx, attempt.modelName, pinnedAuthID, errMsg.Error)
+	proceed, gateErr := h.AuthManager.EvaluatePreOutputStreamFailoverQuotaGate(ctx, attempt.modelName, attempt.pinnedAuthID, errMsg.Error)
 	if !proceed {
 		if gateErr != nil {
 			errMsg.Error = gateErr
 		}
 		return false, false
 	}
-	if !h.responsesWebsocketHasAlternativeReplayTarget(ctx, attempt.modelName, attempt.requestJSON, pinnedAuthID) {
+	if !h.responsesWebsocketHasAlternativeReplayTarget(ctx, attempt.modelName, attempt.requestJSON, attempt.pinnedAuthID) {
 		return false, false
 	}
 	original := *errMsg
 	s.original = &original
 	s.sessionID = attempt.sessionID
-	s.pinnedAuthID = pinnedAuthID
-	log.Infof("responses websocket: pinned quota failover id=%s auth=%s status=%d; replaying the turn on another credential", attempt.sessionID, pinnedAuthID, status)
+	s.pinnedAuthID = attempt.pinnedAuthID
+	log.Infof("responses websocket: pinned quota failover id=%s auth=%s status=%d; replaying the turn on another credential", attempt.sessionID, attempt.pinnedAuthID, responsesWebsocketErrorStatus(errMsg))
 	return true, true
-}
-
-// failedAuthID returns the pinned credential the replay must exclude.
-func (s *responsesWebsocketPinnedQuotaFailover) failedAuthID() string {
-	if s == nil || s.original == nil {
-		return ""
-	}
-	return s.pinnedAuthID
 }
 
 // writeOriginal answers the turn with the pinned credential's quota error after
 // the replay on another credential failed before any output. That error carries
-// the reset time the client needs; the replay's own error does not. An error
-// that arrived as an upstream event is forwarded as that event.
+// the reset time the client needs; the replay's own error does not.
 func (s *responsesWebsocketPinnedQuotaFailover) writeOriginal(
 	c *gin.Context,
 	writer *responsesWebsocketWriter,
 	wsTimelineLog websocketTimelineAppender,
 ) error {
 	markAPIResponseTimestamp(c)
-	var upstreamPayload []byte
-	var payloadErr *responsesWebsocketPayloadError
-	if errors.As(s.original.Error, &payloadErr) && payloadErr != nil {
-		upstreamPayload = payloadErr.payload
-	}
-	errorPayload, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, wsTimelineLog, s.original, upstreamPayload)
+	errorPayload, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, wsTimelineLog, s.original, nil)
 	if wrote {
 		log.Infof(
 			"responses websocket: downstream_out id=%s type=%d event=%s payload=%s",

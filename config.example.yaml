@@ -532,15 +532,11 @@ upstream:
     # into standard user messages across Responses and non-Codex protocols when the request
     # header contains X-Openai-Subagent: collab_spawn.
     orphan-delegation-compatibility: false
-    # When true, a downstream Responses WebSocket turn that is pinned to one credential (for example
-    # after a compaction) retries once on another credential when the pinned credential reports a
-    # quota or cooldown error (usage_limit_reached, or a 429 that put it into cooldown) before any
-    # output reached the client. Other 429s, such as a concurrency limit, keep the pin. Applies to
-    # every turn that is not a native upstream WebSocket passthrough (the proxy then holds the full
-    # transcript), which includes all turns of credentials without upstream WebSockets. If the retry
-    # also fails before output, the client receives the pinned credential's quota error. With Codex
-    # scheduler continuity (a continuity scheduler plugin, or Home), the scheduler's decision and the
-    # request-retry budget still apply: no retry happens when it ends the request.
+    # When true, a Responses WebSocket turn pinned to one credential (for example after a compaction)
+    # that is not a native upstream WebSocket passthrough retries once on another credential when the
+    # pinned credential reports a quota or cooldown error before any output; other 429s keep the pin.
+    # If the retry also fails, the client receives the original quota error. Codex scheduler
+    # continuity decisions still apply.
     # Default: false
     pinned-quota-failover: false
     # When true, scope Codex usage_limit_reached quota cooldowns to the requested model rather
