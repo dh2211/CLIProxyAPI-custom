@@ -2,6 +2,28 @@
 
 English | [中文](README_CN.md) | [日本語](README_JA.md)
 
+> [!NOTE]
+> **This is a customized build of [router-for-me/CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI).**
+> It is upstream v8.1.8 (`dbe641f2`) plus the changes below. Everything else in this README is upstream documentation.
+>
+> **What it adds: pinned quota failover for the Codex Responses WebSocket** (opt-in, off by default)
+>
+> - **The problem:** after a compaction, upstream pins a Responses WebSocket session to one Codex credential. When that credential hits its quota (`429 usage_limit_reached`, or a 429 that puts it into cooldown), every later turn fails, even when other healthy Codex credentials are available.
+> - **The change:** with `upstream.codex.pinned-quota-failover: true` in `config.yaml`, the turn is replayed once on another Codex credential and the pin is dropped. This applies to a turn pinned to a Codex credential that is not a native upstream WebSocket passthrough, when the credential reports a quota or cooldown error before any output reached the client.
+> - **Limits:**
+>   - Other 429s, such as a concurrency limit, keep the pin.
+>   - Non-Codex credentials are never failed over.
+>   - Codex scheduler continuity decisions (the quota gate) still apply.
+>   - If the replay fails before output, the client receives the original quota error. If it fails after output, the client receives the replay's own error.
+>   - With the option off, behaviour is identical to upstream.
+> - **Where the code is:** the logic lives in new files (`sdk/api/handlers/openai/openai_responses_websocket_pinned_quota_failover.go` plus its tests), and upstream files only receive insertions, so the patch rebases cleanly onto newer upstream releases. The config key is wired through `internal/config`, `internal/api/server_options.go` and the hot-reload diff.
+>
+> ```yaml
+> upstream:
+>   codex:
+>     pinned-quota-failover: true
+> ```
+
 If you want to use CLIProxyAPI on your desktop, we recommend our [EasyCLIProxyAPI](https://github.com/router-for-me/EasyCLIProxyAPI) desktop client. It provides a graphical configuration UI, automatic updates, system tray integration, and one-click start/stop for the CLIProxyAPI service.
 
 CLIProxyAPI is a proxy server that provides OpenAI/Gemini/Claude/Codex/Grok compatible API interfaces for CLI.
