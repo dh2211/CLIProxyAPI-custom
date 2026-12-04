@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -75,6 +76,11 @@ func (s *responsesWebsocketPinnedQuotaFailover) decide(
 	if cfg := h.CurrentConfig(); cfg == nil || !cfg.CodexPinnedQuotaFailover {
 		return false, false
 	}
+	// The option covers Codex credentials only. Other providers also pin a turn
+	// after a compaction and keep that pin on their quota errors.
+	if !h.responsesWebsocketIsCodexAuth(attempt.sessionID, attempt.pinnedAuthID) {
+		return false, false
+	}
 	// Only a quota or cooldown error says the pinned credential cannot serve the
 	// turn now. Other 429s, such as a concurrency limit, pass and keep the pin.
 	if !isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) {
@@ -96,6 +102,16 @@ func (s *responsesWebsocketPinnedQuotaFailover) decide(
 	s.pinnedAuthID = attempt.pinnedAuthID
 	log.Infof("responses websocket: pinned quota failover id=%s auth=%s status=%d; replaying the turn on another credential", attempt.sessionID, attempt.pinnedAuthID, responsesWebsocketErrorStatus(errMsg))
 	return true, true
+}
+
+// responsesWebsocketIsCodexAuth reports whether authID names a Codex credential,
+// looked up in the manager first and then in the execution session.
+func (h *OpenAIResponsesAPIHandler) responsesWebsocketIsCodexAuth(sessionID, authID string) bool {
+	auth, ok := h.AuthManager.GetByID(authID)
+	if !ok {
+		auth, ok = h.AuthManager.GetExecutionSessionAuthByID(sessionID, authID)
+	}
+	return ok && auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex")
 }
 
 // writeOriginal answers the turn with the pinned credential's quota error after

@@ -11,6 +11,10 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -333,4 +337,52 @@ func TestResponsesWebsocketHTTPUpstreamQuotaFailoverHonorsQuotaGateRefusal(t *te
 		t.Fatal("the failover's quota gate never consulted the scheduler")
 	}
 	assertNoFailover(f.authAID)
+}
+
+// The option is Codex-only. A turn pinned to another provider's credential, for
+// example after a Claude compaction, keeps its pin on a cooldown error even when
+// another credential of that provider could serve it.
+func TestResponsesWebsocketPinnedQuotaFailoverAppliesToCodexOnly(t *testing.T) {
+	for _, tc := range []struct {
+		provider     string
+		wantFailover bool
+	}{
+		{provider: "codex", wantFailover: true},
+		{provider: "claude", wantFailover: false},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			cfg := &config.Config{}
+			cfg.SDKConfig.CodexPinnedQuotaFailover = true
+			manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
+			manager.SetConfig(cfg)
+			manager.RegisterExecutor(&rawImageStreamTestExecutor{provider: tc.provider})
+
+			modelName := "pinned-quota-provider-" + tc.provider
+			authIDs := []string{"auth-a-" + modelName, "auth-b-" + modelName}
+			for _, authID := range authIDs {
+				if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{ID: authID, Provider: tc.provider, Status: coreauth.StatusActive}); errRegister != nil {
+					t.Fatal(errRegister)
+				}
+				registry.GetGlobalRegistry().RegisterClient(authID, tc.provider, []*registry.ModelInfo{{ID: modelName}})
+				id := authID
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+			}
+			h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager))
+
+			errMsg := &interfaces.ErrorMessage{
+				StatusCode: http.StatusTooManyRequests,
+				Error:      &coreauth.Error{Code: "model_cooldown", Message: "pinned credential is cooling down", HTTPStatus: http.StatusTooManyRequests},
+			}
+			var failover responsesWebsocketPinnedQuotaFailover
+			suppress, replay := failover.decide(context.Background(), h, errMsg, responsesWebsocketPinnedQuotaAttempt{
+				sessionID:    "session-" + modelName,
+				modelName:    modelName,
+				requestJSON:  []byte(fmt.Sprintf(`{"model":%q,"input":"hello"}`, modelName)),
+				pinnedAuthID: authIDs[0],
+			})
+			if suppress != tc.wantFailover || replay != tc.wantFailover {
+				t.Fatalf("decide() = (%t, %t), want (%t, %t)", suppress, replay, tc.wantFailover, tc.wantFailover)
+			}
+		})
+	}
 }
